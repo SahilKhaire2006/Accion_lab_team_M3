@@ -1,11 +1,38 @@
 """
 Tests for role swap endpoint.
+
+NOTE: faster_whisper, pyannote, and sounddevice are GPU/native packages that may
+not be installed in lightweight CI environments. We mock them before importing
+app.main so the FastAPI app boots without those packages.
 """
+import sys
+import types
 import pytest
 import json
 import tempfile
 import os
 from pathlib import Path
+from unittest.mock import MagicMock
+
+# ── Mock GPU / native packages so app.main can be imported without them ─────
+def _make_mock(name):
+    mod = types.ModuleType(name)
+    sys.modules[name] = mod
+    return mod
+
+for _pkg in [
+    "faster_whisper",
+    "pyannote", "pyannote.audio", "pyannote.core",
+    "torch", "sounddevice", "soundfile",
+]:
+    if _pkg not in sys.modules:
+        _make_mock(_pkg)
+
+# Provide the classes the app code uses
+sys.modules["faster_whisper"].WhisperModel = MagicMock()
+sys.modules["sounddevice"].query_devices = MagicMock(return_value={"name": "mock_mic"})
+sys.modules["sounddevice"].InputStream = MagicMock()
+
 from starlette.testclient import TestClient
 from app.main import app
 

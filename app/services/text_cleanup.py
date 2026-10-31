@@ -1,4 +1,4 @@
-"""
+﻿"""
 LLM-based text cleanup for garbled Whisper segments (opt-in, targeted).
 """
 import os
@@ -52,7 +52,7 @@ def detect_garbled_segments(segments: List[Dict]) -> List[Dict]:
     # Count flagged segments
     garbled_count = sum(1 for seg in segments if seg.get("likely_garbled"))
     if garbled_count > 0:
-        print(f"  ⚠️  {garbled_count} segment(s) flagged as likely garbled")
+        print(f"  [WARN]  {garbled_count} segment(s) flagged as likely garbled")
         for seg in segments:
             if seg.get("likely_garbled"):
                 print(f"    [{seg['start']:.2f}s] Reason: {seg['garbled_reason']}")
@@ -88,13 +88,13 @@ def cleanup_garbled_segments(segments: List[Dict]) -> List[Dict]:
     try:
         from groq import Groq
     except ImportError:
-        print("  ⚠️  groq package not installed, skipping cleanup")
+        print("  [WARN]  groq package not installed, skipping cleanup")
         return segments
     
     # Get configuration
     api_key = os.getenv("GROQ_API_KEY")
     if not api_key or api_key == "your_groq_api_key_here":
-        print("  ⚠️  GROQ_API_KEY not configured, skipping cleanup")
+        print("  [WARN]  GROQ_API_KEY not configured, skipping cleanup")
         return segments
     
     model = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
@@ -223,6 +223,6 @@ Return ONLY a JSON object in this format:
             continue
     
     if cleaned_count > 0:
-        print(f"  ✓ Cleaned {cleaned_count} segment(s). Original text preserved in 'text' field.")
+        print(f"  [OK] Cleaned {cleaned_count} segment(s). Original text preserved in 'text' field.")
     
     return segments

@@ -1,7 +1,7 @@
 """
 Merge diarization results with Whisper transcript segments.
 """
-from typing import List, Dict
+from typing import List, Dict, Optional
 
 
 def calculate_overlap(seg_start: float, seg_end: float, turn_start: float, turn_end: float) -> float:
@@ -26,87 +26,128 @@ def calculate_overlap(seg_start: float, seg_end: float, turn_start: float, turn_
 def split_segment_at_boundaries(
     segment: Dict,
     diarization_turns: List[Dict],
-    overlap_threshold: float = 0.15
-) -> List[Dict]:
+    max_turn_distance: float = 1.0
+) -> Optional[List[Dict]]:
     """
-    Split an oversized Whisper segment at diarization boundaries using word timestamps.
+    Split a Whisper segment at diarization speaker boundaries using word timestamps.
+    
+    Assigns each word to the best matching diarization turn based on word midpoint.
+    Then groups consecutive words with the same speaker. If multiple speakers are
+    present, returns clean sub-segments with no dropped words.
     
     Args:
         segment: Whisper segment with start, end, text, and optionally words
         diarization_turns: List of diarization turns
-        overlap_threshold: Minimum overlap ratio to consider (15% of segment duration)
+        max_turn_distance: Maximum distance in seconds from word to turn boundary
         
     Returns:
-        List of sub-segments, each assigned to a speaker
+        List of sub-segments with speaker labels, or None if no split needed
     """
     seg_start = segment["start"]
     seg_end = segment["end"]
-    seg_duration = seg_end - seg_start
     
-    # Find all turns that significantly overlap this segment
-    overlapping_turns = []
-    for turn in diarization_turns:
-        overlap = calculate_overlap(seg_start, seg_end, turn["start"], turn["end"])
-        if overlap > seg_duration * overlap_threshold:
-            overlapping_turns.append({
-                **turn,
-                "overlap": overlap
-            })
-    
-    # If only one turn overlaps significantly, no split needed
-    if len(overlapping_turns) <= 1:
+    words = segment.get("words", [])
+    if not words:
         return None
-    
-    # Check if we have word-level timestamps
-    if "words" not in segment or not segment["words"]:
-        print(f"    ⚠️  Segment [{seg_start:.2f}-{seg_end:.2f}] spans multiple speakers but lacks word timestamps - assigned to dominant speaker only")
+
+    # Filter turns that are relevant to this segment (overlapping or within 1.0s)
+    relevant_turns = [
+        t for t in diarization_turns
+        if calculate_overlap(seg_start, seg_end, t["start"], t["end"]) > 0 or
+           (t["start"] <= seg_end + max_turn_distance and t["end"] >= seg_start - max_turn_distance)
+    ]
+
+    if not relevant_turns:
         return None
-    
-    # Sort turns by start time
-    overlapping_turns.sort(key=lambda x: x["start"])
-    
-    # Split segment by creating sub-segments at turn boundaries
+
+    # If all relevant turns have the same speaker, no split is needed
+    unique_turn_speakers = set(t["speaker"] for t in relevant_turns)
+    if len(unique_turn_speakers) <= 1:
+        return None
+
+    # Assign each word to the most suitable turn
+    word_speakers = []
+    for w in words:
+        w_start = w.get("start", seg_start)
+        w_end = w.get("end", seg_end)
+        w_mid = (w_start + w_end) / 2.0
+
+        best_turn = None
+        best_score = -float("inf")
+
+        for turn in relevant_turns:
+            t_start = turn["start"]
+            t_end = turn["end"]
+
+            # Direct containment is best score
+            if t_start <= w_mid <= t_end:
+                # Give higher priority to turns where the word is well within the boundary
+                margin = min(w_mid - t_start, t_end - w_mid)
+                score = 100.0 + margin
+            else:
+                # Word is outside turn: compute distance penalty
+                dist = min(abs(w_mid - t_start), abs(w_mid - t_end))
+                score = -dist
+
+            if score > best_score:
+                best_score = score
+                best_turn = turn
+
+        word_spk = best_turn["speaker"] if best_turn else "UNKNOWN"
+        word_speakers.append((w, word_spk))
+
+    # Check if there are actually multiple speakers assigned across the words
+    assigned_speakers = set(spk for _, spk in word_speakers if spk != "UNKNOWN")
+    if len(assigned_speakers) <= 1:
+        return None
+
+    # Group consecutive words with the same speaker
     sub_segments = []
-    words = segment["words"]
-    
-    for i, turn in enumerate(overlapping_turns):
-        turn_start = turn["start"]
-        turn_end = turn["end"]
-        
-        # Find words that fall within this turn's time range
-        turn_words = [
-            w for w in words
-            if w["start"] >= turn_start and w["end"] <= turn_end
-        ]
-        
-        # Also include words that overlap the turn boundary
-        if not turn_words:
-            turn_words = [
-                w for w in words
-                if (w["start"] < turn_end and w["end"] > turn_start)
-            ]
-        
-        if turn_words:
-            sub_text = " ".join(w["word"] for w in turn_words).strip()
-            if sub_text:  # Only add if there's actual text
+    curr_speaker = None
+    curr_words = []
+
+    for w, spk in word_speakers:
+        if curr_speaker is None:
+            curr_speaker = spk
+            curr_words = [w]
+        elif spk == curr_speaker:
+            curr_words.append(w)
+        else:
+            # Emit sub-segment
+            sub_text = " ".join(cw.get("word", "").strip() for cw in curr_words).strip()
+            if sub_text:
                 sub_segments.append({
-                    "start": turn_words[0]["start"],
-                    "end": turn_words[-1]["end"],
+                    "start": round(curr_words[0].get("start", seg_start), 2),
+                    "end": round(curr_words[-1].get("end", seg_end), 2),
                     "text": sub_text,
-                    "speaker": turn["speaker"]
+                    "speaker": curr_speaker,
+                    "words": curr_words
                 })
-    
-    # Return sub-segments if we successfully split
+            curr_speaker = spk
+            curr_words = [w]
+
+    if curr_words:
+        sub_text = " ".join(cw.get("word", "").strip() for cw in curr_words).strip()
+        if sub_text:
+            sub_segments.append({
+                "start": round(curr_words[0].get("start", seg_start), 2),
+                "end": round(curr_words[-1].get("end", seg_end), 2),
+                "text": sub_text,
+                "speaker": curr_speaker,
+                "words": curr_words
+            })
+
+    # Only return if we actually split into multiple distinct segments
     if len(sub_segments) > 1:
         return sub_segments
-    
+
     return None
 
 
 def merge_transcript_with_speakers(
     whisper_segments: List[Dict],
     diarization_turns: List[Dict],
-    long_segment_threshold: float = 8.0
+    long_segment_threshold: float = 1.5
 ) -> List[Dict]:
     """
     Merge Whisper transcript segments with diarization speaker turns.
@@ -159,16 +200,16 @@ def merge_transcript_with_speakers(
         print(f"    Segment {seg_idx}: [{seg_start:.2f}s - {seg_end:.2f}s] ({seg_duration:.2f}s)")
         print(f"      Text: {seg['text'][:80]}")
         
-        # Try to split long segments that span multiple speakers
-        if seg_duration > long_segment_threshold:
-            sub_segments = split_segment_at_boundaries(seg, diarization_turns)
-            if sub_segments:
-                print(f"      ✓ Split into {len(sub_segments)} sub-segments:")
-                for sub_idx, sub_seg in enumerate(sub_segments):
-                    print(f"        Sub {sub_idx}: {sub_seg['speaker']} [{sub_seg['start']:.2f}s - {sub_seg['end']:.2f}s]")
-                merged.extend(sub_segments)
-                split_count += 1
-                continue
+        # Try to split segments that span multiple speakers (even short ones)
+        # by checking if they have meaningful overlap with more than one speaker turn
+        sub_segments = split_segment_at_boundaries(seg, diarization_turns)
+        if sub_segments:
+            print(f"      [OK] Split into {len(sub_segments)} sub-segments:")
+            for sub_idx, sub_seg in enumerate(sub_segments):
+                print(f"        Sub {sub_idx}: {sub_seg['speaker']} [{sub_seg['start']:.2f}s - {sub_seg['end']:.2f}s] - {sub_seg['text'][:60]}")
+            merged.extend(sub_segments)
+            split_count += 1
+            continue
         
         # Find turn with maximum overlap (standard behavior)
         best_speaker = "UNKNOWN"
@@ -203,9 +244,9 @@ def merge_transcript_with_speakers(
                 print(f"        Turn {detail['turn_idx']} ({detail['speaker']} {detail['turn_range']}): {detail['overlap']:.2f}s overlap")
         
         if best_turn_idx is None:
-            print(f"      → Assigned to UNKNOWN (no overlapping turns found)")
+            print(f"      -> Assigned to UNKNOWN (no overlapping turns found)")
         else:
-            print(f"      → Assigned to {best_speaker} (turn {best_turn_idx}, max overlap: {max_overlap:.2f}s)")
+            print(f"      -> Assigned to {best_speaker} (turn {best_turn_idx}, max overlap: {max_overlap:.2f}s)")
         
         # Create merged segment
         merged_seg = {
@@ -233,7 +274,7 @@ def merge_transcript_with_speakers(
     print(f"    Segment distribution: {speaker_segment_counts}")
     
     if len(unique_merged_speakers) < len(unique_diarization_speakers):
-        print(f"    ⚠️  WARNING: Merge collapsed {len(unique_diarization_speakers)} detected speakers into {len(unique_merged_speakers)} — possible merge bug!")
+        print(f"    [WARN]  WARNING: Merge collapsed {len(unique_diarization_speakers)} detected speakers into {len(unique_merged_speakers)} - possible merge bug!")
         missing_speakers = unique_diarization_speakers - unique_merged_speakers
         print(f"    Missing speakers: {missing_speakers}")
         

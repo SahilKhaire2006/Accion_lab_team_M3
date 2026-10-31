@@ -1,4 +1,4 @@
-"""
+﻿"""
 Transcript formatter for generating structured JSON output.
 """
 from typing import List, Dict
@@ -84,7 +84,7 @@ class TranscriptFormatter:
         with open(output_path, 'w', encoding='utf-8') as f:
             json.dump(transcript, f, indent=2, ensure_ascii=False)
         
-        print(f"\n✓ Transcript saved to: {output_path}")
+        print(f"\n[OK] Transcript saved to: {output_path}")
         
         return str(output_path)
     

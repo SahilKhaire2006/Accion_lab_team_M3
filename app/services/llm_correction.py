@@ -14,12 +14,12 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-# Fast, reliable models currently available on Groq — ordered by preference
-_PRIMARY_MODEL   = "openai/gpt-oss-20b"
-_FALLBACK_MODELS = ["openai/gpt-oss-120b", "groq/compound-mini", "groq/compound"]
+# Fast, reliable models on Groq — ordered by preference
+# NOTE: model IDs must NOT have the "groq/" prefix when calling Groq SDK directly
+_PRIMARY_MODEL   = "openai/gpt-oss-120b"
+_FALLBACK_MODELS = ["openai/gpt-oss-20b", "qwen/qwen3.8-27b"]
 
 # Max segments to send in one LLM call — beyond this we sample
-# gpt-oss-20b handles ~20 segments reliably without hitting token limits
 _MAX_SEGMENTS_PER_CALL = 20
 
 
@@ -42,7 +42,7 @@ def refine_roles_with_llm(segments: List[Dict]) -> List[Dict]:
             refined_roles = _call_groq_sampled(segments)
 
         if not refined_roles or len(refined_roles) != len(segments):
-            print("  ⚠️  LLM refinement failed, keeping diarization roles")
+            print("  [WARN]  LLM refinement failed, keeping diarization roles")
             for seg in segments:
                 seg["role_source"] = "diarization_only"
             return segments
@@ -56,11 +56,11 @@ def refine_roles_with_llm(segments: List[Dict]) -> List[Dict]:
             else:
                 seg["role_source"] = "llm_confirmed"
 
-        print(f"  ✓ LLM refined: {changes} change(s), {len(segments)-changes} confirmed")
+        print(f"  [OK] LLM refined: {changes} change(s), {len(segments)-changes} confirmed")
         return segments
 
     except Exception as e:
-        print(f"  ⚠️  LLM refinement error: {e}")
+        print(f"  [WARN]  LLM refinement error: {e}")
         for seg in segments:
             seg["role_source"] = "diarization_only"
         return segments
@@ -87,30 +87,36 @@ def _call_groq_sampled(segments: List[Dict]) -> List[str]:
     # Map sample indices back to their roles
     sample_role_map = {sample_indices[i]: sample_roles[i] for i in range(len(sample_indices))}
 
-    # Determine dominant pattern from sample
-    # Find the role of SPEAKER_00 equivalent from first few segments
-    first_role = sample_roles[0]  # role of segment 0
-    second_role = "Patient" if first_role == "Doctor" else "Doctor"
+    # Build a speaker-to-role mapping from the sampled results
+    # This is more reliable than alternating heuristic — uses actual diarization speaker IDs
+    speaker_role_map: dict = {}
+    for i, role in zip(sample_indices, sample_roles):
+        spk = segments[i].get("speaker", "UNKNOWN")
+        if spk != "UNKNOWN":
+            # If we see conflicting assignments for same speaker, majority wins
+            if spk not in speaker_role_map:
+                speaker_role_map[spk] = {}
+            speaker_role_map[spk][role] = speaker_role_map[spk].get(role, 0) + 1
 
-    # Build full roles list using LLM results for sampled segments,
-    # and alternating heuristic based on speaker changes for the rest
+    # Resolve to single role per speaker
+    resolved_speaker_role: dict = {}
+    for spk, votes in speaker_role_map.items():
+        resolved_speaker_role[spk] = max(votes, key=votes.get)
+
+    print(f"  [LLM] Speaker→Role map from sample: {resolved_speaker_role}")
+
+    # Build full roles list — use speaker map for all segments
     full_roles = []
-    prev_speaker = None
-    current_role = first_role
-
     for i, seg in enumerate(segments):
         if i in sample_role_map:
-            # Use LLM result directly
             full_roles.append(sample_role_map[i])
-            current_role = sample_role_map[i]
-            prev_speaker = seg.get("speaker", "UNKNOWN")
         else:
-            # Infer from speaker change pattern
-            this_speaker = seg.get("speaker", "UNKNOWN")
-            if this_speaker != prev_speaker and this_speaker != "UNKNOWN":
-                current_role = "Patient" if current_role == "Doctor" else "Doctor"
-            full_roles.append(current_role)
-            prev_speaker = this_speaker
+            spk = seg.get("speaker", "UNKNOWN")
+            if spk in resolved_speaker_role:
+                full_roles.append(resolved_speaker_role[spk])
+            else:
+                # Fallback: use the role of the previous segment
+                full_roles.append(full_roles[-1] if full_roles else "Doctor")
 
     return full_roles
 
@@ -123,12 +129,12 @@ def _call_groq(segments: List[Dict]) -> List[str]:
     try:
         from groq import Groq
     except ImportError:
-        print("  ⚠️  groq package not installed")
+        print("  [WARN]  groq package not installed")
         return []
 
     api_key = os.getenv("GROQ_API_KEY")
     if not api_key or api_key == "your_groq_api_key_here":
-        print("  ⚠️  GROQ_API_KEY not configured")
+        print("  [WARN]  GROQ_API_KEY not configured")
         return []
 
     # Build compact context — just index, role, and text (no speaker labels)
@@ -174,7 +180,7 @@ Return ONLY the JSON object, no explanation."""
 
             content = response.choices[0].message.content
             if not content or not content.strip():
-                print(f"  ✗ {model}: empty response")
+                print(f"  [FAIL] {model}: empty response")
                 continue
 
             content = content.strip()
@@ -197,7 +203,7 @@ Return ONLY the JSON object, no explanation."""
                     break
 
             if roles is None or len(roles) != len(segments):
-                print(f"  ✗ {model}: expected {len(segments)} roles, got "
+                print(f"  [FAIL] {model}: expected {len(segments)} roles, got "
                       f"{len(roles) if roles else 'None'}")
                 continue
 
@@ -214,20 +220,20 @@ Return ONLY the JSON object, no explanation."""
 
             invalid = [r for r in normalised if r not in ("Doctor", "Patient")]
             if invalid:
-                print(f"  ✗ {model}: invalid roles {invalid[:3]}")
+                print(f"  [FAIL] {model}: invalid roles {invalid[:3]}")
                 continue
 
-            print(f"  ✓ LLM success with {model}")
+            print(f"  [OK] LLM success with {model}")
             return normalised
 
         except Exception as e:
-            print(f"  ✗ {model}: {type(e).__name__}: {str(e)[:120]}")
+            print(f"  [FAIL] {model}: {type(e).__name__}: {str(e)[:120]}")
             if hasattr(e, "response"):
                 print(f"    HTTP {getattr(e.response, 'status_code', '?')}: "
                       f"{getattr(e.response, 'text', '')[:150]}")
             continue
 
-    print("  ✗ All models failed")
+    print("  [FAIL] All models failed")
     return []
 
 
@@ -244,10 +250,218 @@ def validate_groq_config() -> str:
         available = [m.id for m in models_response.data]
 
         if _PRIMARY_MODEL in available:
-            print(f"✓ Groq configured — primary model: {_PRIMARY_MODEL}")
+            print(f"[OK] Groq configured — primary model: {_PRIMARY_MODEL}")
             return ""
         else:
-            return (f"⚠️  Primary model '{_PRIMARY_MODEL}' not found. "
+            return (f"[WARN]  Primary model '{_PRIMARY_MODEL}' not found. "
                     f"Available: {', '.join(available[:5])}")
     except Exception as e:
-        return f"⚠️  Groq validation error: {e}"
+        return f"[WARN]  Groq validation error: {e}"
+
+
+# ---------------------------------------------------------------------------
+# Master Prompt 3-Chunk Window Contextual Refiner (Sections 8, 9, 10, 11, 25, 26)
+# ---------------------------------------------------------------------------
+
+def _extract_words_set(text: str) -> set:
+    import re
+    return set(re.findall(r"\b[a-zA-Z0-9']+\b", text.lower()))
+
+
+_COMMON_STOPWORDS = {
+    "a", "an", "the", "and", "or", "but", "if", "because", "as", "what",
+    "which", "this", "that", "these", "those", "then", "just", "so", "than",
+    "such", "both", "through", "about", "for", "is", "of", "while", "during",
+    "to", "from", "in", "out", "on", "off", "again", "further", "then", "once",
+    "here", "there", "when", "where", "why", "how", "all", "any", "both", "each",
+    "few", "more", "most", "other", "some", "such", "no", "nor", "not", "only",
+    "own", "same", "so", "than", "too", "very", "s", "t", "can", "will", "just",
+    "don", "should", "now", "i", "me", "my", "myself", "we", "our", "ours",
+    "you", "your", "yours", "yourself", "yourselves", "he", "him", "his",
+    "himself", "she", "her", "hers", "herself", "it", "its", "itself", "they",
+    "them", "their", "theirs", "themselves", "am", "is", "are", "was", "were",
+    "be", "been", "being", "have", "has", "had", "having", "do", "does", "did"
+}
+
+
+def _validate_anti_hallucination(input_utterances: List[Dict], output_turns: List[Dict]) -> bool:
+    """
+    Section 25: Ensure the LLM never invented clinical facts or hallucinated words.
+    Output words must be substantially covered by the input words.
+    """
+    if not output_turns:
+        return False
+
+    input_text = " ".join(u.get("text", "") for u in input_utterances)
+    output_text = " ".join(t.get("text", "") for t in output_turns)
+
+    in_words = _extract_words_set(input_text)
+    out_words = _extract_words_set(output_text)
+
+    if not out_words:
+        return False
+
+    # Out-of-vocabulary words created by LLM (excluding common grammatical stopwords)
+    new_substantive_words = (out_words - in_words) - _COMMON_STOPWORDS
+    if len(new_substantive_words) > 2:
+        print(f"  [WARN] LLM hallucination detected! New substantive words: {list(new_substantive_words)[:5]}")
+        return False
+
+    return True
+
+
+def local_rule_refine_window(window_payload: Dict) -> Dict:
+    """
+    Deterministic rule-based window refiner used as primary logic or fallback.
+    - Merges consecutive same-speaker segments (Section 12)
+    - Keeps different speakers split (Section 13)
+    - Preserves overlaps (Section 14)
+    - Applies lexical role mapping from roles.py (Section 15)
+    - Preserves exact Whisper words verbatim (Section 25)
+    """
+    from app.services.roles import detect_speaker_roles
+
+    utterances = window_payload.get("utterances", [])
+    if not utterances:
+        return {"turns": []}
+
+    # Lexical role detection
+    role_map = detect_speaker_roles(utterances)
+
+    turns = []
+    for u in utterances:
+        raw_spk = u.get("speaker", "UNKNOWN")
+        role = role_map.get(raw_spk, raw_spk).upper()
+        if role not in ("DOCTOR", "PATIENT"):
+            role = "DOCTOR" if "00" in raw_spk else "PATIENT"
+
+        turns.append({
+            "speaker": role,
+            "speaker_raw": raw_spk,
+            "start": round(float(u.get("start", 0.0)), 2),
+            "end": round(float(u.get("end", 0.0)), 2),
+            "text": str(u.get("text", "")).strip(),
+            "overlap": bool(u.get("overlap", False))
+        })
+
+    # Merge consecutive same-speaker turns
+    if len(turns) <= 1:
+        return {"turns": turns}
+
+    merged_turns = []
+    curr = dict(turns[0])
+
+    for nxt in turns[1:]:
+        same_spk = curr["speaker"] == nxt["speaker"]
+        gap = nxt["start"] - curr["end"]
+        # Merge if same speaker and small gap and neither is overlapping
+        if same_spk and gap <= 4.0 and not curr["overlap"] and not nxt["overlap"]:
+            c_txt = curr["text"].rstrip()
+            n_txt = nxt["text"].lstrip()
+            if c_txt and not c_txt.endswith((".", "?", "!", ",", ";")):
+                curr["text"] = f"{c_txt}. {n_txt}"
+            else:
+                curr["text"] = f"{c_txt} {n_txt}"
+            curr["end"] = max(curr["end"], nxt["end"])
+        else:
+            merged_turns.append(curr)
+            curr = dict(nxt)
+
+    merged_turns.append(curr)
+    return {"turns": merged_turns}
+
+
+def refine_window_with_llm(window_payload: Dict) -> Dict:
+    """
+    Master Prompt Section 8-11:
+    Sends a rolling 3-chunk window to Groq for contextual refinement:
+    - Conversational grouping and sentence merging across chunks
+    - Doctor / Patient role confirmation
+    - Preserves exact transcript wording (anti-hallucination check)
+    Falls back gracefully to local_rule_refine_window on any failure.
+    """
+    utterances = window_payload.get("utterances", [])
+    if not utterances:
+        return {"turns": []}
+
+    api_key = os.getenv("GROQ_API_KEY")
+    if not api_key or api_key == "your_groq_api_key_here":
+        return local_rule_refine_window(window_payload)
+
+    try:
+        from groq import Groq
+        client = Groq(api_key=api_key)
+    except Exception:
+        return local_rule_refine_window(window_payload)
+
+    # Prepare structured JSON prompt
+    system_prompt = (
+        "You are a clinical conversation segmentation engine. "
+        "You receive structured transcription segments with timestamps and acoustic speaker labels.\n"
+        "Your task:\n"
+        "1. Map speakers to 'DOCTOR' and 'PATIENT' based on provided evidence and dialogue context.\n"
+        "2. Merge consecutive speech from the same speaker into one conversational turn.\n"
+        "3. Keep turns split when the other speaker speaks. Support interruptions.\n"
+        "4. CRITICAL: NEVER invent, rewrite, summarize, or alter spoken words. Keep the exact transcript wording from the input.\n"
+        "5. Return ONLY a valid JSON object: {\"turns\": [{\"speaker\": \"DOCTOR\"|\"PATIENT\", \"start\": float, \"end\": float, \"text\": string, \"overlap\": boolean}]}"
+    )
+
+    user_payload_str = json.dumps(window_payload, indent=2)
+    models_to_try = [_PRIMARY_MODEL] + _FALLBACK_MODELS
+
+    for model in models_to_try:
+        try:
+            response = client.chat.completions.create(
+                model=model,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_payload_str}
+                ],
+                temperature=0.0,
+                max_tokens=1024,
+                response_format={"type": "json_object"}
+            )
+            raw_content = response.choices[0].message.content
+            if not raw_content or not raw_content.strip():
+                continue
+
+            parsed = json.loads(raw_content.strip())
+            turns = parsed.get("turns") or parsed.get("utterances")
+            if not turns or not isinstance(turns, list):
+                continue
+
+            # Validate anti-hallucination
+            if not _validate_anti_hallucination(utterances, turns):
+                print("  [WARN] LLM failed anti-hallucination check, falling back to local refiner")
+                return local_rule_refine_window(window_payload)
+
+            # Normalise speaker names
+            clean_turns = []
+            for t in turns:
+                spk_str = str(t.get("speaker", "UNKNOWN")).strip().upper()
+                if "DOC" in spk_str:
+                    spk = "DOCTOR"
+                elif "PAT" in spk_str:
+                    spk = "PATIENT"
+                else:
+                    spk = "DOCTOR"
+
+                clean_turns.append({
+                    "speaker": spk,
+                    "start": round(float(t.get("start", 0.0)), 2),
+                    "end": round(float(t.get("end", 0.0)), 2),
+                    "text": str(t.get("text", "")).strip(),
+                    "overlap": bool(t.get("overlap", False))
+                })
+
+            print(f"  [OK] Groq 3-chunk window refined ({model}): {len(clean_turns)} turns")
+            return {"turns": clean_turns}
+
+        except Exception as e:
+            print(f"  [WARN] Groq model {model} error: {e}")
+            continue
+
+    # Graceful local fallback
+    print("  [INFO] Using local rule refiner for 3-chunk window")
+    return local_rule_refine_window(window_payload)
+

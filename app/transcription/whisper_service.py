@@ -4,10 +4,25 @@ Whisper-based transcription service for local speech-to-text processing.
 Singleton pattern: model is loaded ONCE at startup and reused across all
 requests — eliminates the per-request model load cost (~3-5s).
 """
+import os
+import sys
+from pathlib import Path
+
+# Ensure CUDA DLLs from torch/lib are discoverable by CTranslate2 on Windows
+try:
+    import torch
+    _torch_lib = str(Path(torch.__file__).parent / "lib")
+    if os.path.exists(_torch_lib):
+        if hasattr(os, "add_dll_directory"):
+            os.add_dll_directory(_torch_lib)
+        if _torch_lib not in os.environ.get("PATH", ""):
+            os.environ["PATH"] = _torch_lib + os.pathsep + os.environ.get("PATH", "")
+except Exception:
+    pass
+
 from faster_whisper import WhisperModel
 from typing import List, Dict
 import numpy as np
-from pathlib import Path
 import time
 
 # ---------------------------------------------------------------------------
@@ -17,27 +32,42 @@ _whisper_model = None
 _whisper_model_name = None
 
 
-def get_whisper_model(model_name: str = "base.en", device: str = "cpu") -> WhisperModel:
+def get_whisper_model(model_name: str = "base.en", device: str = "auto", compute_type: str = "auto") -> WhisperModel:
     """
     Get or create the Whisper model singleton.
-    First call loads the model; subsequent calls return the cached instance.
+    Honors WHISPER_DEVICE from environment if set, otherwise auto-detects CUDA.
     """
     global _whisper_model, _whisper_model_name
 
     if _whisper_model is not None and _whisper_model_name == model_name:
         return _whisper_model
 
+    # Auto-detect best device or use environment override
+    if device == "auto":
+        env_device = os.getenv("WHISPER_DEVICE")
+        if env_device and env_device.strip().lower() in ("cuda", "cpu"):
+            device = env_device.strip().lower()
+        else:
+            try:
+                import torch
+                device = "cuda" if torch.cuda.is_available() else "cpu"
+            except ImportError:
+                device = "cpu"
+
+    if compute_type == "auto":
+        compute_type = "float16" if device == "cuda" else "int8"
+
     t0 = time.time()
-    print(f"[WhisperService] Loading model '{model_name}' on {device}...")
+    print(f"[WhisperService] Loading model '{model_name}' on {device} ({compute_type})...")
     _whisper_model = WhisperModel(
         model_name,
         device=device,
-        compute_type="int8",        # INT8 quantisation — 2-3x faster on CPU
-        num_workers=2,              # parallel decoding workers
-        cpu_threads=4,              # use 4 CPU threads for inference
+        compute_type=compute_type,
+        num_workers=2,
+        cpu_threads=4,
     )
     _whisper_model_name = model_name
-    print(f"[WhisperService] Model ready in {time.time() - t0:.2f}s")
+    print(f"[WhisperService] Model ready in {time.time() - t0:.2f}s  (device={device})")
     return _whisper_model
 
 
@@ -46,12 +76,28 @@ def warmup_whisper(model_name: str = "base.en"):
     get_whisper_model(model_name)
 
 
+def is_whisper_model_ready(model_name: str = "small.en") -> bool:
+    """Check if the requested Whisper model singleton is fully loaded and ready."""
+    return _whisper_model is not None and _whisper_model_name == model_name
+
+
+_whisper_service_instances: Dict[str, "WhisperService"] = {}
+
+
+def get_whisper_service(model_name: str = "small.en") -> "WhisperService":
+    """Get or create the WhisperService singleton for the requested model."""
+    global _whisper_service_instances
+    if model_name not in _whisper_service_instances:
+        _whisper_service_instances[model_name] = WhisperService(model_name=model_name)
+    return _whisper_service_instances[model_name]
+
+
 class WhisperService:
     """Handles local Whisper transcription using the module-level singleton."""
 
     AVAILABLE_MODELS = ["tiny.en", "base.en", "small.en", "medium.en", "large-v2"]
 
-    def __init__(self, model_name: str = "base.en", device: str = "cpu"):
+    def __init__(self, model_name: str = "base.en", device: str = "auto"):
         if model_name not in self.AVAILABLE_MODELS:
             raise ValueError(
                 f"Model {model_name} not recognised. "
@@ -59,7 +105,6 @@ class WhisperService:
             )
         self.model_name = model_name
         self.device = device
-        # Grab the singleton immediately — no lazy loading per request
         self.model = get_whisper_model(model_name, device)
 
     def load_model(self):
@@ -81,12 +126,14 @@ class WhisperService:
         segments_iter, info = self.model.transcribe(
             audio_path,
             language=language,
-            beam_size=2,                            # was 5 — major speed gain
-            best_of=1,                              # no sampling, deterministic
+            beam_size=5,                            # higher beam = better accuracy
+            best_of=1,
+            temperature=0.0,                        # fully deterministic
             vad_filter=True,
             vad_parameters=dict(
-                min_silence_duration_ms=300,        # was 500 — catches more pauses
-                speech_pad_ms=200,
+                min_silence_duration_ms=500,        # avoid mid-sentence cuts
+                speech_pad_ms=400,                  # more context around speech
+                threshold=0.35,                     # lower = catches quieter speech
             ),
             word_timestamps=True,
             condition_on_previous_text=False,       # prevents hallucination cascade
@@ -126,32 +173,49 @@ class WhisperService:
         """
         t0 = time.time()
 
-        segments_iter, _ = self.model.transcribe(
-            audio_data,
-            language=language,
-            beam_size=2,
-            best_of=1,
-            vad_filter=True,
-            vad_parameters=dict(min_silence_duration_ms=300, speech_pad_ms=200),
-            word_timestamps=True,
-            condition_on_previous_text=False,
-        )
+        # Silero VAD (inside faster-whisper) requires float32; librosa returns float64
+        if audio_data.dtype != np.float32:
+            audio_data = audio_data.astype(np.float32)
 
-        result = []
-        for segment in segments_iter:
-            seg_data = {
-                "start": round(segment.start + offset_seconds, 2),
-                "end":   round(segment.end   + offset_seconds, 2),
-                "text":  segment.text.strip(),
-            }
-            if hasattr(segment, "words") and segment.words:
-                seg_data["words"] = [
-                    {"start": round(w.start + offset_seconds, 2),
-                     "end":   round(w.end   + offset_seconds, 2),
-                     "word":  w.word}
-                    for w in segment.words
-                ]
-            result.append(seg_data)
+        from contextlib import nullcontext
+        try:
+            from app.services.diarization import get_gpu_lock
+            gpu_lock = get_gpu_lock()
+        except Exception:
+            gpu_lock = None
+
+        with (gpu_lock if gpu_lock is not None else nullcontext()):
+            segments_iter, _ = self.model.transcribe(
+                audio_data,
+                language=language,
+                beam_size=2,                    # fast for live streaming
+                best_of=1,
+                temperature=0.0,
+                vad_filter=True,
+                vad_parameters=dict(
+                    min_silence_duration_ms=400,
+                    speech_pad_ms=300,
+                    threshold=0.35,
+                ),
+                word_timestamps=True,
+                condition_on_previous_text=False,
+            )
+
+            result = []
+            for segment in segments_iter:
+                seg_data = {
+                    "start": round(segment.start + offset_seconds, 2),
+                    "end":   round(segment.end   + offset_seconds, 2),
+                    "text":  segment.text.strip(),
+                }
+                if hasattr(segment, "words") and segment.words:
+                    seg_data["words"] = [
+                        {"start": round(w.start + offset_seconds, 2),
+                         "end":   round(w.end   + offset_seconds, 2),
+                         "word":  w.word}
+                        for w in segment.words
+                    ]
+                result.append(seg_data)
 
         print(f"  [Whisper chunk @ {offset_seconds:.1f}s] "
               f"{len(result)} segs in {time.time()-t0:.2f}s")

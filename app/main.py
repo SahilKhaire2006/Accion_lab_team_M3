@@ -1,6 +1,10 @@
 """
 Main FastAPI application for Privacy-Preserving Clinical Scribe.
 """
+import warnings
+warnings.filterwarnings("ignore", category=UserWarning, module="pyannote")
+warnings.filterwarnings("ignore", message=".*torchcodec.*")
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
@@ -54,14 +58,14 @@ async def startup_event():
     # Pre-load Whisper in background (takes 3-5s, non-blocking)
     def _warm_whisper():
         print("[Startup] Pre-loading Whisper model...")
-        warmup_whisper("base.en")
-        print("[Startup] ✓ Whisper model ready")
+        warmup_whisper("small.en")
+        print("[Startup] [OK] Whisper model ready")
 
     # Pre-load pyannote in background (takes 5-15s, non-blocking)
     def _warm_diarization():
         print("[Startup] Pre-loading Diarization pipeline...")
         warmup_diarization()
-        print("[Startup] ✓ Diarization pipeline ready")
+        print("[Startup] [OK] Diarization pipeline ready")
 
     threading.Thread(target=_warm_whisper,     daemon=True).start()
     threading.Thread(target=_warm_diarization, daemon=True).start()

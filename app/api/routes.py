@@ -1,4 +1,4 @@
-"""
+﻿"""
 FastAPI routes for transcription service.
 """
 from fastapi import APIRouter, UploadFile, File, HTTPException, Form
@@ -100,7 +100,7 @@ async def transcribe_audio(
             transcript["saved_to"] = output_path
         
         print(f"{'='*60}")
-        print("✓ Processing complete!")
+        print("[OK] Processing complete!")
         print(f"{'='*60}\n")
         
         return JSONResponse(content=transcript)
