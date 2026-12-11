@@ -48,3 +48,6 @@ ffmpeg.zip
 
 # Kiro IDE config
 .kiro/
+
+# Old Whisper+Pyannote+Groq implementation (local reference only, never push)
+old_implementation/

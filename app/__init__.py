@@ -1,1 +1,1 @@
-# Privacy-Preserving Clinical Scribe - Audio & Transcription Module
+# tests/realtime_nvidia/backend/app/__init__.py
