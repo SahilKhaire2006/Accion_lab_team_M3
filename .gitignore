@@ -1,4 +1,4 @@
-# Python
+﻿# Python
 __pycache__/
 *.py[cod]
 *$py.class
@@ -29,7 +29,7 @@ models/
 # Logs
 *.log
 
-# Environment variables — never commit tokens
+# Environment variables â€” never commit tokens
 .env
 .env.local
 
@@ -42,12 +42,62 @@ temp/
 tmp/
 *.tmp
 
-# ffmpeg binaries — too large for GitHub, install separately
+# ffmpeg binaries â€” too large for GitHub, install separately
 ffmpeg/
 ffmpeg.zip
 
 # Kiro IDE config
 .kiro/
 
-# Old Whisper+Pyannote+Groq implementation (local reference only, never push)
-old_implementation/
+# Core pipeline reference (local only)
+core_pipeline/
+
+# Session recordings and outputs (too large, sensitive)
+output/
+sample_audio/
+recordings/
+logs/
+reports/
+*.wav
+*.mp3
+*.m4a
+*.flac
+
+# Temporary and test artifacts
+temp_*.wav
+temp_*.json
+test*.wav
+Port
+
+# Excess documentation files (keep only README.md)
+BUG_FIXES_SUMMARY.md
+CURRENT_STATUS.txt
+NEXT_STEPS.md
+INSTALLATION_GUIDE.md
+SETUP_GUIDE.md
+TESTING_GUIDE.md
+START_HERE.md
+WHATS_NEW.md
+README_WINDOWS_SETUP.md
+TEAM_B_INTEGRATION.md
+TEAM_B_COMPATIBILITY_SUMMARY.md
+PROJECT_DOCUMENTATION.md
+install_fix.bat
+create_sample_audio.py
+record_live_audio.py
+quick_test.py
+test_transcription.py
+requirements-simple.txt
+
+# Tests (kept locally but not needed on main branch)
+tests/
+
+# NeMo test environments
+tests/realtime_nvidia/
+tests/realtime_stt_eval/
+
+# Model and cache directories
+models/
+model_cache/
+
+
