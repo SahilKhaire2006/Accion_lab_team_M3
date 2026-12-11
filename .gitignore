@@ -49,8 +49,8 @@ ffmpeg.zip
 # Kiro IDE config
 .kiro/
 
-# Core pipeline reference (local only)
-core_pipeline/
+# Core pipeline reference (kept for team reference)
+# core_pipeline/ — now tracked on GitHub
 
 # Session recordings and outputs (too large, sensitive)
 output/
