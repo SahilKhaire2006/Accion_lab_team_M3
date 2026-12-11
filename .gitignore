@@ -101,3 +101,8 @@ models/
 model_cache/
 
 
+
+Port
+test_transcription.py
+sample_audio/*.m4a
+output/*.wav
