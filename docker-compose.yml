@@ -1,0 +1,54 @@
+version: "3.9"
+
+# Clinical Scribe — Full Stack
+# Runs: FastAPI backend + Nginx reverse proxy
+# NeMo-Speech.cpp must be started separately on the GPU host.
+
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: clinical_scribe_backend
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      - NEMO_SPEECH_HOST=${NEMO_SPEECH_HOST:-127.0.0.1}
+      - NEMO_SPEECH_WS_PORT=${NEMO_SPEECH_WS_PORT:-8090}
+      - NVIDIA_ASR_MODEL=${NVIDIA_ASR_MODEL:-nemotron-3.5}
+      - NVIDIA_DIARIZATION_MODEL=${NVIDIA_DIARIZATION_MODEL:-nemotron-3-diarization}
+      - MAX_SPEAKERS=${MAX_SPEAKERS:-2}
+      - SAMPLE_RATE=${SAMPLE_RATE:-16000}
+      - FIRST_SPEAKER_ROLE=${FIRST_SPEAKER_ROLE:-Doctor}
+      - SECOND_SPEAKER_ROLE=${SECOND_SPEAKER_ROLE:-Patient}
+      - HOST=0.0.0.0
+      - PORT=8000
+    volumes:
+      - ./logs:/app/logs
+      - ./recordings:/app/recordings
+      - ./output:/app/output
+    networks:
+      - clinical_net
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/test/status"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  nginx:
+    image: nginx:alpine
+    container_name: clinical_scribe_nginx
+    restart: unless-stopped
+    ports:
+      - "80:80"
+    volumes:
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      - backend
+    networks:
+      - clinical_net
+
+networks:
+  clinical_net:
+    driver: bridge
